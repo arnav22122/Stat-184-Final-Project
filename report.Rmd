@@ -1,0 +1,426 @@
+---
+title: "Ames Home Finder: Real Estate Analytics and Recommendation System"
+subtitle: "STAT 184 Final Project"
+author: "Arnav Patel"
+date: "December 2026"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE)
+library(ggplot2)
+
+raw    <- read.csv("ames.csv")
+ames   <- read.csv("ames_clean.csv")
+scored <- read.csv("ames_scored.csv")
+mr     <- readRDS("model_results.rds")
+lot    <- readRDS("lot_check.rds")
+
+dollar <- scales::dollar
+pct    <- function(b) round(100 * (exp(b) - 1), 1)   # log coefficient to % change
+```
+
+# 1. Overview
+
+A real estate company wants to turn raw housing data into insight and help
+customers pick homes that fit their needs. This project builds that in R:
+it cleans the Ames Housing data, explores what drives prices, fits a
+regression model, and uses the model in a recommender that customers reach
+through a Shiny app.
+
+**Data.** The Ames Housing dataset (De Cock, 2011) has `r format(nrow(raw), big.mark = ",")`
+home sales in Ames, Iowa from 2006 to 2010, with `r ncol(raw)` columns. It is
+included as `ames.csv`.
+
+**Files.** Each step is its own script and reads the output of the one
+before it, so later steps never change earlier data.
+
+| File | What it does | Output |
+|---|---|---|
+| `01_clean.R` | Cleaning and NA decisions | `ames_clean.csv` |
+| `02_explore.R` | Four analysis questions and charts | `plots/` |
+| `03_regression.R` | Model, value gap, red flags, labels | `ames_scored.csv`, `model_results.rds` |
+| `03b_lot_area_check.R` | Lot size test on 50 splits | `lot_check.rds` |
+| `04_recommend.R` | Defines `recommend()` and input checks | (none) |
+| `04_tests.R` | Tests for `recommend()` | console |
+| `app.R` | Shiny app, loads `04_recommend.R` | app |
+| `05_app_tests.R` | Tests the app's server code | console |
+
+# 2. Data preparation
+
+## 2.1 Rows kept
+
+| Step | Rows |
+|---|---|
+| Original data | `r format(nrow(raw), big.mark = ",")` |
+| Keep only Normal and Partial (new home) sales | `r format(nrow(raw) - 272, big.mark = ",")` |
+| Remove homes over 4,000 sq ft (as the data's author recommends) | `r format(nrow(ames), big.mark = ",")` |
+
+Foreclosures, short sales, family sales and land deals (272 rows) were
+removed because their prices do not reflect a normal market sale, and a
+recommender should not compare customers against them. No rows were lost
+to missing values in the model columns.
+
+## 2.2 Missing values
+
+NA does not mean the same thing in every column, so each was checked:
+
+- **Pool.QC and Fireplace.Qu:** NA means "none". This was confirmed
+  exactly: every NA in Pool.QC has Pool.Area = 0, and every NA in
+  Fireplace.Qu has Fireplaces = 0, with no exceptions either way.
+- **Alley and Fence:** the data dictionary says NA means "none", but there
+  is no companion column to confirm it. As indirect evidence, alleys are
+  concentrated in old neighborhoods (about 25% of pre-1940 homes have one,
+  vs about 3% of newer homes), which a random "unknown" would not produce.
+  Section 4.4 shows the question stopped mattering once lot size was in the
+  model.
+- **Lot.Frontage:** truly missing (every lot touches a street), and missing
+  far more often on cul-de-sac lots, so filling it with an average would be
+  biased. It was dropped, and Lot.Area (no NAs) is used for lot size.
+- **Garage.Yr.Blt:** NA mostly means no garage. One value was 2207, an
+  obvious typo, fixed to 2007. The column is 0.84 correlated with Year.Built
+  and was dropped; Garage.Cars covers the garage.
+- **Basement bathrooms:** the two NAs are homes with no basement, set to 0.
+
+## 2.3 New columns
+
+- `age = Yr.Sold - Year.Built`. One home was sold before it was finished
+  (age -1) and was set to 0.
+- `total_baths` = full + half baths, above ground and basement (halves count 0.5).
+- `price_per_sqft`, and yes/no flags for alley, fence, pool and fireplace.
+- `remodeled`. **Bug found and fixed:** Year.Remod.Add never goes below
+  1950 in this data, so every pre-1950 home first looked remodeled. A
+  pre-1950 home with a remodel year of exactly 1950 now counts as not
+  remodeled. After the fix, `r sum(scored$remodeled)` homes count as remodeled,
+  down from `r format(sum(scored$Year.Remod.Add > scored$Year.Built), big.mark = ",")` before it (in the cleaned data).
+
+# 3. Exploratory analysis
+
+The median sale price is `r dollar(median(ames$price))` and the mean is
+`r dollar(round(mean(ames$price)))`. Prices are right-skewed, which matters
+for the regression (section 4).
+
+```{r, out.width = "80%"}
+knitr::include_graphics("plots/00_price_histogram.png")
+```
+
+## Q1. Which neighborhoods cost the most per square foot?
+
+Only neighborhoods with 20 or more sales are ranked, so a few sales cannot
+make a neighborhood look extreme. That leaves
+`r sum(table(ames$Neighborhood) >= 20)` of `r length(unique(ames$Neighborhood))`.
+
+```{r}
+counts <- table(ames$Neighborhood)
+big <- names(counts[counts >= 20])
+h <- aggregate(price_per_sqft ~ Neighborhood, data = ames[ames$Neighborhood %in% big, ], FUN = median)
+h <- h[order(h$price_per_sqft, decreasing = TRUE), ]
+top3 <- head(h, 3); bot3 <- tail(h, 3)
+```
+
+Most expensive: `r paste0(top3$Neighborhood, " (", dollar(round(top3$price_per_sqft)), ")", collapse = ", ")`.
+Least expensive: `r paste0(bot3$Neighborhood, " (", dollar(round(bot3$price_per_sqft)), ")", collapse = ", ")`.
+The most expensive neighborhoods cost nearly twice as much per square foot
+as the cheapest.
+
+```{r, out.width = "80%"}
+knitr::include_graphics("plots/01_neighborhoods.png")
+```
+
+## Q2. How much does quality add?
+
+```{r}
+q <- aggregate(price ~ Overall.Qual, data = ames, FUN = median)
+```
+
+Median price rises at every quality level from 4 upward, from
+`r dollar(q$price[q$Overall.Qual == 4])` at level 4 to
+`r dollar(q$price[q$Overall.Qual == 10])` at level 10. Levels 1 to 3 have
+only `r sum(ames$Overall.Qual <= 3)` homes between them.
+
+```{r, out.width = "80%"}
+knitr::include_graphics("plots/02_quality.png")
+```
+
+## Q3. Do newer or remodeled homes sell for more per square foot?
+
+Compared by price per square foot within age groups, since remodeled homes
+tend to be older. Price per square foot falls steadily with age. A remodel
+helps most for homes 51 to 75 years old; for homes 11 to 30 years old,
+remodeled homes actually sell for slightly less per square foot.
+
+```{r, out.width = "80%"}
+knitr::include_graphics("plots/03_age_remodel.png")
+```
+
+## Q4. Did prices change around the 2008 crash?
+
+```{r}
+y <- aggregate(price ~ Yr.Sold, data = ames, FUN = median)
+n <- table(ames$Yr.Sold)
+```
+
+The median price stayed flat, between `r dollar(min(y$price))` and
+`r dollar(max(y$price))` every year. The number of sales moved more, from
+`r n["2007"]` in 2007 to `r n["2008"]` in 2008. The data stops in July
+2010, so 2010's low count is a partial year, not a market drop.
+
+```{r, out.width = "80%"}
+knitr::include_graphics("plots/04_sales_by_year.png")
+```
+
+# 4. Regression
+
+## 4.1 The model
+
+The final model predicts **log(price)** from living area, overall quality,
+age, garage size, total bathrooms, basement size, log(lot area),
+neighborhood (those with under 20 sales grouped as "Other"), remodeling,
+overall condition, a functional-issue flag, central air and kitchen
+quality. It explains **`r round(100 * mr$r2, 1)`%** of the variation in
+log price (adjusted R² = `r round(mr$adj_r2, 4)`).
+
+```{r}
+ct <- mr$coef_table
+labels <- c(area = "100 sq ft more living area",
+            Overall.Qual = "Each step up in overall quality",
+            age = "10 years older",
+            Garage.Cars = "Each extra garage space",
+            total_baths = "Each extra bathroom",
+            Total.Bsmt.SF = "100 sq ft more basement",
+            "log(Lot.Area)" = "Lot 10% bigger",
+            remodeledTRUE = "Remodeled",
+            Overall.Cond = "Each step up in condition",
+            functional_issueTRUE = "Has functional issues",
+            Central.AirY = "Has central air")
+# How many units each row describes (so tiny per-unit effects are readable)
+step <- c(area = 100, Overall.Qual = 1, age = 10, Garage.Cars = 1,
+          total_baths = 1, Total.Bsmt.SF = 100, remodeledTRUE = 1,
+          Overall.Cond = 1, functional_issueTRUE = 1, Central.AirY = 1)
+b <- ct[, "estimate"]
+effect <- ifelse(rownames(ct) == "log(Lot.Area)",
+                 round(100 * (1.1^b - 1), 1),
+                 pct(b * step[rownames(ct)]))
+p <- ct[, "p_value"]
+tab <- data.frame(Variable = labels[rownames(ct)],
+                  "Change in price (%)" = effect,
+                  "p-value" = ifelse(p < 0.001, "< 0.001", round(p, 3)),
+                  check.names = FALSE)
+knitr::kable(tab, row.names = FALSE)
+```
+
+Each percentage holds the other variables fixed. For example, two homes
+alike in every other way differ by about
+`r pct(ct["Overall.Qual", "estimate"])`% in price for each step of quality.
+
+## 4.2 Why log(price)
+
+Both versions were fit on 80% of the homes and tested on the other 20%
+(seed 184). The rule, written before running, was to use log(price) only
+if its test error in dollars was at least 2% lower.
+
+| Model | Test RMSE | Test MAE |
+|---|---|---|
+| price | `r dollar(round(mr$rmse_price))` | `r dollar(round(mr$mae_price))` |
+| log(price) | `r dollar(round(mr$rmse_log))` | `r dollar(round(mr$mae_log))` |
+
+The log model's error is `r round(mr$pct_better, 1)`% lower. The residual
+plot agrees: the plain-price model curves and even predicts some prices
+below $0, while the log model's errors are centered on zero.
+
+```{r, out.width = "90%"}
+knitr::include_graphics("plots/05_residuals.png")
+```
+
+## 4.3 Bathrooms and lot size
+
+- **Bathrooms.** Full.Bath first came out *negative* (about -$11,000 per
+  bathroom). It is 0.64 correlated with living area, so the model was
+  splitting one effect between two variables. `total_baths` replaced it and
+  is positive.
+- **Lot size.** Lot.Area was left out at first. Raw lot area is risky
+  because a few lots are huge (up to 215,245 sq ft vs a median of 9,475).
+  Three versions were tested on 50 random splits (`03b_lot_area_check.R`):
+
+```{r}
+names(lot) <- c("Lot term", "Median test RMSE", "Worst test RMSE")
+lot[, 2] <- dollar(lot[, 2]); lot[, 3] <- dollar(lot[, 3])
+knitr::kable(lot, row.names = FALSE)
+```
+
+log(Lot.Area) beat no lot term in all 50 splits. Raw Lot.Area had the worst
+single split, which matches a test split that failed when a huge lot landed
+in it.
+
+## 4.4 Dropping has_alley
+
+In step 1, adding has_alley and has_fence to a smaller model passed an
+F-test (p = 0.005), and has_alley was worth about -$9,100, so the rule set
+in advance said to keep it. Once log(lot area) was added, has_alley's
+p-value rose to 0.91, and to 0.33 with condition variables. Alley homes
+tend to sit on small, older lots, so the "alley effect" was really lot
+size. has_alley was dropped. The rule was right for the model it was tested
+on; that model was missing a variable.
+
+## 4.5 Condition variables
+
+Overall condition, functional issues, central air and kitchen quality were
+added (section 5 explains why). Adjusted R² rose from
+`r round(mr$adj_r2_no_condition, 4)` to `r round(mr$adj_r2, 4)`.
+
+# 5. Recommendation system
+
+## 5.1 How a home is scored
+
+1. **Hard limits:** price within budget, minimum bedrooms and bathrooms,
+   optional neighborhoods, and optionally hiding homes with red flags.
+2. **Four parts, each 0 to 1,** rescaled among the homes that pass the
+   limits: size, quality, newness, and value.
+3. **Score** = weighted average of the four parts, using the customer's
+   0 to 5 weights.
+
+## 5.2 Not calling a problem home a bargain
+
+"Value" means a home sold for less than the model predicts. The risk is
+that a home is cheap because of a problem the model cannot see. This was
+handled in four layers:
+
+1. **Model the problems.** Condition variables were added to the model.
+2. **Red flags.** Nine checks (below average condition, functional issues,
+   fair or poor kitchen, fair or poor heating, no central air, older wiring,
+   next to a busy road or railroad, fair or poor exterior, unpaved driveway).
+   A flagged home cannot be labeled a bargain and shows its reasons instead.
+3. **Cap.** Homes 25% or more below prediction are labeled "Unusual price,
+   check the listing", since a gap that large is more likely a problem or a
+   data error.
+4. **Value is one weighted part.** It only counts for clean homes, and is
+   capped at 0.25 (`VALUE_MAX`). With no cap, turning value on changed 6 to
+   9 of the top 10 homes. The rule set before tuning was that at least 5 of
+   the top 10 must stay the same, and the tests check this at five budgets.
+
+```{r}
+vt <- mr$value_types
+```
+
+Labels: `r vt["below similar homes"]` homes "Priced below similar homes",
+`r vt["low, with red flags"]` "Priced low, but: (reasons)", and
+`r vt["unusual, check listing"]` "Unusual price, check the listing".
+
+## 5.3 Did layer 1 work? An independent check
+
+Four of the nine flags measure things now in the model, so a drop in those
+mostly shows the model learned what it was given. The other five (heating,
+wiring, busy road or railroad, exterior, driveway) are **not** in the
+model, so they are the fair test.
+
+```{r}
+fc <- mr$flag_check
+names(fc) <- c("Flags", "Old model: low-priced", "Old model: others",
+               "New model: low-priced", "New model: others")
+knitr::kable(fc, row.names = FALSE, caption = "% of homes with at least one red flag")
+ind <- fc[fc$Flags == "5 independent", ]
+ratio <- round(ind[["New model: low-priced"]] / ind[["New model: others"]], 1)
+```
+
+On the independent flags, low-priced homes barely improved
+(`r ind[["Old model: low-priced"]]`% to `r ind[["New model: low-priced"]]`%)
+and still have a red flag about **`r ratio` times** as often as other
+homes. So adding condition variables improved the model, but did not make
+"priced low" a reliable sign of a good deal by itself. Layers 2 and 3 do
+that work.
+
+## 5.4 Example search
+
+A $150,000 budget with at least 3 bedrooms, default weights:
+
+```{r}
+invisible(capture.output(source("04_recommend.R")))
+ex <- recommend(budget = 150000, min_beds = 3)
+ex$price <- dollar(ex$price)
+knitr::kable(ex[, c("neighborhood", "price", "sqft", "beds", "baths",
+                    "quality", "age", "score", "note")], row.names = FALSE)
+```
+
+The five Edwards townhouses near the top (orders 2829 to 2833) are one 2004
+development, all rated "Maj1" for major functional problems. They rank high
+on size, quality and age for the price, but the flags catch them: each
+shows "Priced low, but: damage or functional issues" and gets no value
+credit. Ticking "Hide homes with red flags" removes them.
+
+# 6. The Shiny app
+
+`app.R` loads the same `recommend()` that `04_tests.R` tests, using
+`source("04_recommend.R")`, so customers use the exact code that was
+tested. The app has no scoring code of its own.
+
+- **Sidebar:** budget, minimum bedrooms and bathrooms, neighborhoods,
+  "hide homes with red flags", and four preference sliders.
+- **Main panel:** a status line, the top 10 table with a short note for
+  each home, an optional table of full red-flag reasons, and a chart of the
+  top 10 among all homes in budget.
+
+```{r, out.width = "90%"}
+if (file.exists("evidence/10_restyled_app.jpg")) {
+  knitr::include_graphics("evidence/10_restyled_app.jpg")
+}
+```
+
+**Input checks.** A blank or unusable budget, zero or negative budgets,
+limits no home meets, and all weights at 0 each give a plain message
+instead of an error. When nothing matches, the message names the limit
+that is blocking results (for example, "The cheapest home with 5 or more
+bedrooms is $90,000"), not just the cheapest home overall.
+
+# 7. Verification
+
+| Check | How | Result |
+|---|---|---|
+| NA means "none" (pool, fireplace) | Compared with Pool.Area and Fireplaces | Exact match |
+| Cleaning numbers | Repeated independently in Python | Matched |
+| Remodel flag | Chart showed no non-remodeled old homes; traced to 1950 floor | Fixed in `01_clean.R` |
+| price vs log(price) | 80/20 test, rule set in advance | log, `r round(mr$pct_better)`% lower error |
+| Lot size | 50 random splits | log lot best in 50 of 50 |
+| has_alley | Rechecked after adding lot size | Dropped (p = 0.33) |
+| Bargains vs hidden problems | 5 flags not in the model | Still about `r ratio`x; layers 2 and 3 added |
+| Value weight | Top 10 overlap with value on vs off | At least 5 of 10 at 5 budgets |
+| `recommend()` | `04_tests.R` | All pass |
+| App server | `05_app_tests.R` with `testServer()` | 18 of 18 pass |
+| Real browser input | Typed bad budgets into the app | See section 8 |
+
+# 8. Limitations
+
+- **Past sales.** "Priced below similar homes" means a home *sold* for less
+  than similar homes did between 2006 and 2010. It is not a current listing
+  price.
+- **2010 is a partial year** (January to July).
+- **Red flags are not complete.** Low-priced homes still carry more of the
+  independent flags than other homes, so some problems the data does not
+  record are likely still there.
+- **Budget box.** In the RStudio app window, the number box removes "$" and commas, so "$200,000" works.
+  But "200k" becomes 200, and the customer sees "No homes match within
+  $200". The message shows the number, but it is easy to miss.
+- **Alley NA meaning** could not be confirmed directly, though it no longer
+  affects the model.
+- **Neighborhoods with under 20 sales** are grouped as "Other" in the model.
+
+# 9. AI use
+
+AI (Claude) was used throughout to plan, write and revise code, as the
+assignment allows. All decisions, the checks in section 7, and the
+problems found are documented in the separate AI interaction portfolio.
+
+# 10. References
+
+De Cock, D. (2011). Ames, Iowa: Alternative to the Boston Housing Data as
+an End of Semester Regression Project. *Journal of Statistics Education*,
+19(3).
+
+R Core Team (2025). *R: A Language and Environment for Statistical
+Computing.* R Foundation for Statistical Computing.
+
+Wickham, H. (2016). *ggplot2: Elegant Graphics for Data Analysis.* Springer.
+
+Chang, W., et al. (2024). *shiny: Web Application Framework for R.*
